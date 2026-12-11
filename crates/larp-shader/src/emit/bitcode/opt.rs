@@ -3515,6 +3515,33 @@ impl Module {
             )
     }
 
+    /// Local and groupshared stores cannot alias a raw SRV. Group-only
+    /// fences likewise expose no UAV writes. Exclude entire blocks downstream
+    /// of any other effect, including paths through joins and loop back edges.
+    fn before_device_writes(&self, tree: &Tree, effects: &[Effect]) -> Vec<bool> {
+        let mut clean = vec![true; self.blocks.len()];
+        let mut pending = Vec::new();
+        for &b in &tree.order {
+            if self.blocks[b].body.iter().any(|&i| {
+                self.class(effects, i) == Effect::Writes
+                    && !matches!(self.insts[i as usize].op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..))
+                    && !matches!(self.barrier_mode(i), Some(1 | 8 | 9))
+            }) {
+                clean[b] = false;
+                pending.push(b);
+            }
+        }
+        while let Some(b) = pending.pop() {
+            for &next in successors(self.blocks[b].term).iter() {
+                if clean[next] {
+                    clean[next] = false;
+                    pending.push(next);
+                }
+            }
+        }
+        clean
+    }
+
     // A block inherits its predecessors' last memory definition only when
     // they all agree. An unvisited back edge starts a new region at the
     // header. A write anywhere on a branch (including a barrier or atomic)
@@ -4256,6 +4283,11 @@ impl Module {
         let fixed_funcs = (passes & (FIXED | IDIOMS) != 0).then(|| self.fixed_funcs());
         let fixed = (passes & FIXED != 0).then_some(immutable_reads);
         let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
+        // A raw SRV read may dominate many rounds of groupshared
+        // communication before the first device write. Only change the
+        // lookup key, leaving the barriers and local memory ops intact.
+        let clean = (regions.is_some() && !immutable_reads && self.funcs.iter().any(|f| f.name == "dx.op.barrier"))
+            .then(|| self.before_device_writes(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
         let mut changed = false;
@@ -4356,6 +4388,7 @@ impl Module {
                 },
                 _ => v,
             };
+            let read_only = clean.as_ref().is_some_and(|blocks| blocks[b]);
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             // Two joins of the same values from the same blocks are one.
@@ -4476,7 +4509,7 @@ impl Module {
                     }
                 } else if regions.is_some()
                     && class == Effect::Reads
-                    && let Some(key) = self.raw_srv_key(i, region)
+                    && let Some(key) = self.raw_srv_key(i, if read_only { usize::MAX } else { region })
                 {
                     if let Some(&first) = known_dom_loads.get(&key) {
                         repl[i as usize] = Some(first);
@@ -10373,6 +10406,54 @@ mod pr3145_tests {
             [vec![below, below], vec![top, top]]
         );
         m.write();
+    }
+
+    #[test]
+    fn raw_srv_reuse_crosses_group_only_fences_before_device_writes() {
+        for (mode, write, back_edge, reuse) in [
+            (1, false, false, true),
+            (8, false, false, true),
+            (9, false, false, true),
+            (3, false, false, false),
+            (5, false, false, false),
+            (9, true, false, false),
+            (9, false, true, false),
+        ] {
+            let Diamond { k: Kit { mut m, b, writes, .. }, then, other, join, x, y, c } = diamond();
+            let i32t = m.int(32);
+            let void = m.void();
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+            let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+            let ty = m.func_ty(void, vec![i32t, i32t]);
+            let barrier = m.function("dx.op.barrier", ty, Some(Attr::NoDuplicate), false);
+            let (op, kind, zero) = (m.i32(216), m.i32(11), m.i32(0));
+            let desc = m.aggregate(props, &[kind, zero]);
+            let h = m.call(b, annotate, vec![op, x, desc]);
+            let op = m.i32(139);
+            let first = m.call(b, load, vec![op, h, x]);
+            let (sync, mask) = (m.i32(80), m.i32(mode));
+            m.call(then, barrier, vec![sync, mask]);
+            if write {
+                m.call(other, writes, vec![x, y]);
+            }
+            let second = m.call(join, load, vec![op, h, x]);
+            let exit = m.new_block();
+            m.terminate(join, Term::Br(exit));
+            m.call(exit, writes, vec![first, second]);
+            if back_edge {
+                let tail = m.new_block();
+                m.terminate(exit, Term::CondBr(c, then, tail));
+                m.terminate(tail, Term::Ret);
+            } else {
+                m.terminate(exit, Term::Ret);
+            }
+            m.optimise(DOM_LOADS);
+            assert_eq!(stores(&m, exit), [vec![first, if reuse { first } else { second }]]);
+            assert!(m.blocks[then].body.iter().any(|&i| m.barrier_mode(i) == Some(mode)));
+        }
     }
 
     #[test]

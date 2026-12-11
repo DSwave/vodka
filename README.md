@@ -6,9 +6,11 @@ This fork of [skuza-oss/vodka](https://github.com/skuza-oss/vodka) targets Serie
 
 - On Series X with a DXGI local budget up to 12 GiB, the existing alias pool can share compatible render targets, streamed textures use 32 MiB blocks, and empty buffer heaps can retire under pressure. The Series S threshold stays below 10 GiB.
 - The pipeline loader indexes shader payloads in place and resolves each referenced shader once. Saves stream shared payloads through a 256 KiB buffer. Pipeline states reuse identical descriptions and allocate translated variants and completed pipelines on demand.
-- Texture detail, ray tracing, upscaler scale and shader output are unchanged. Existing shader and pipeline blobs remain usable. Switching executables invalidates the warm manifest for one launch.
+- The shader translator reuses matching read-only raw buffer loads across groupshared operations when the earlier read dominates and no device writes or UAV fences can intervene. Texture detail, ray tracing, upscaler model and render scale stay unchanged. Allow the first launch to rebuild translations. Unchanged pipeline blobs can still be reused.
+- Startup prewarms the quad mask variants observed on previous runs. New variants can incur work on their first draw. Set `LARP_QUAD_PREWARM=targets` to include speculative variants for matching render targets.
+- When driver cache trimming is active during a long compile, the final scan waits for the pipeline hold to end and revisits mappings the driver may have touched again.
 
-To compare memory layouts on a Series X budget of 10–12 GiB, set `LARP_ALIAS_SHARE=0` and `LARP_TEX_BLOCK_MB=64` for the older allocation sizes. Remove both variables to restore the fork defaults. For rendered FPS measurements, set `LARP_FRAME_RATE=60`, `LARP_FRAME_GENERATION=off` and `LARP_RESOLUTION=3840x2160`. Use the same save, camera route, render scale, executable path and warmed cache in both runs.
+To compare memory layouts on a Series X budget of 10–12 GiB, set `LARP_ALIAS_SHARE=0` and `LARP_TEX_BLOCK_MB=64` for the older allocation sizes. Remove both variables to restore the fork defaults. For rendered FPS measurements, set `LARP_FRAME_RATE=60`, `LARP_FRAME_GENERATION=off` and `LARP_RESOLUTION=3840x2160`. Use the same save, camera route, render scale, executable path and warmed cache in both runs. Set `LARP_FRAME_TIMES=1` with info logging to record the individual present intervals in microseconds, batched once per report. After warmup, divide 1,000,000 by the mean interval for average FPS and by the mean of the slowest 1% of intervals for 1% low FPS.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

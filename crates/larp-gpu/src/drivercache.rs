@@ -58,8 +58,18 @@ fn run(every: u64, trim: bool) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     }
     let mut done: Vec<CacheView> = Vec::new();
+    let mut trimmed_while_building = false;
     for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));
+        // Long builds can outlive all five scans. The driver touches the
+        // same mappings again while compiling, so reserve the final scan
+        // for after the hold and revisit those mappings once, at idle priority.
+        if trim && look == LOOKS && trimmed_while_building {
+            while crate::pipeline::holding_input() {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            done.clear();
+        }
         let t0 = Instant::now();
         let views = find();
         done.retain(|view| views.contains(view));
@@ -81,6 +91,7 @@ fn run(every: u64, trim: bool) {
         };
         let mut skipped = 0;
         if trim && !fresh.is_empty() {
+            trimmed_while_building |= crate::pipeline::holding_input();
             for &view in &fresh {
                 let missed = take_out(view);
                 skipped += missed;

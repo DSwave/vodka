@@ -1033,6 +1033,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
+fn prewarm_quad(p: &Pending, known: &HashSet<String>, targets: &HashSet<String>) -> bool {
+    p.graphics.as_ref().is_some_and(|g| {
+        known.contains(p.key()) || (!targets.is_empty() && targets.contains(&g.target_set()))
+    })
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -1040,15 +1046,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
-/// With each listed pipeline the quad mask variant ([`Pending::quad_of`])
-/// if it draws to a target set a variant was drawn with. The title sets a
-/// quad sample mask for the fading draws of its G-buffer draw lists, LOD
-/// cross-fades and entity alpha, and one title pipeline serves its masked
-/// and unmasked draws:
-/// which pipelines fade is said only at the draw, but a creation
-/// says what it draws to. In one run 382 of the 451 pipelines with a
-/// variant drew to the two six-target sets, which 6,924 of the listed
-/// creations do.
+/// By default prewarm the exact quad masks requested by earlier draws.
+/// Sharing a render-target format is a poor predictor of a masked draw.
+/// Other variants still follow the normal first-draw path. Use
+/// `LARP_QUAD_PREWARM=targets` to restore speculative prewarming.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -1061,7 +1062,8 @@ fn listed() {
         let (containers, _) = super::created::parse_shaders(&bytes);
         let mut resolved = HashMap::<&str, Arc<Shader>>::with_capacity(containers.len());
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = if with_variant.is_empty() {
+        let speculate = std::env::var("LARP_QUAD_PREWARM").is_ok_and(|v| v.trim().eq_ignore_ascii_case("targets"));
+        let target_sets: HashSet<String> = if !speculate || with_variant.is_empty() {
             HashSet::new()
         } else {
             list.iter()
@@ -1088,9 +1090,8 @@ fn listed() {
                 without_shader += 1;
                 continue;
             };
-            let graphics = listed.graphics();
-            let variant = !target_sets.is_empty() && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            let p = shared(Pending::new(shaders, graphics));
+            let p = shared(Pending::new(shaders, listed.graphics()));
+            let variant = prewarm_quad(&p, &with_variant, &target_sets);
             queue(&p);
             queued += 1;
             if variant {
@@ -2061,6 +2062,48 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn prewarm_only_observed_quad_variants_unless_predicting_by_target() {
+        let p = Pending::new(Vec::new(), Some(Box::default()));
+        let mut other = Pending::new(Vec::new(), Some(Box::default()));
+        other.key = "other shader, same targets".into();
+        let known = HashSet::from([p.key.clone()]);
+        let mut targets = HashSet::new();
+        assert!(prewarm_quad(&p, &known, &targets));
+        assert!(!prewarm_quad(&other, &known, &targets));
+        targets.insert(p.graphics.as_ref().unwrap().target_set());
+        assert!(prewarm_quad(&other, &known, &targets));
+        assert!(!prewarm_quad(&Pending::new(Vec::new(), None), &known, &targets));
+    }
+
+    /// Compare warm-up policies against a local cache without creating a device.
+    #[test]
+    #[ignore = "requires LARP_CACHE_DIR with a completed session"]
+    fn replay_quad_history() {
+        let root = std::path::PathBuf::from(std::env::var_os("LARP_CACHE_DIR").unwrap());
+        super::super::blobs::use_pipeline_cache(root.join("pipelines"));
+        let known = super::super::created::quads();
+        let list = super::super::created::list();
+        assert!(!known.is_empty() && !list.is_empty());
+        let targets = list.iter().filter(|l| known.contains(&l.key()))
+            .filter_map(|l| Some(l.graphics()?.target_set())).collect::<HashSet<_>>();
+        let mut exact = 0;
+        let mut broad = 0;
+        let empty = HashSet::new();
+        for l in &list {
+            let Some(g) = l.graphics() else { continue };
+            let mut p = Pending::new(Vec::new(), Some(g));
+            p.key = l.key();
+            let requested = prewarm_quad(&p, &known, &empty);
+            let speculative = prewarm_quad(&p, &known, &targets);
+            assert!(!requested || speculative);
+            exact += usize::from(requested);
+            broad += usize::from(speculative);
+        }
+        eprintln!("{} records, {} observed, {exact} exact, {broad} by target", list.len(), known.len());
+        assert!(exact > 0 && exact <= known.len());
+    }
 
     #[test]
     fn offline_compile_slots_follow_the_bulk_throttle() {
