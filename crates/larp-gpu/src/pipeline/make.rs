@@ -42,7 +42,7 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -198,7 +198,7 @@ impl Pending {
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let _ = self.made.set(made.map(Box::new));
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
@@ -438,7 +438,7 @@ pub(crate) fn waiting() -> u64 {
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    p.made.get().and_then(Option::as_ref)
+    p.made.get().and_then(Option::as_deref)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -454,7 +454,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 super::created::note_quad(&base.key);
             }
         }
-        return made.as_ref();
+        return made.as_deref();
     }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -481,7 +481,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait_lasting(p, frame);
         }
     }
-    p.made.get()?.as_ref()
+    p.made.get()?.as_deref()
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -1057,26 +1057,39 @@ fn listed() {
         // disk are passed over undescribed (`Pending::make`).
         super::manifest::load();
         let list = super::created::list();
-        let containers = super::created::containers();
+        let bytes = super::created::shader_file();
+        let (containers, _) = super::created::parse_shaders(&bytes);
+        let mut resolved = HashMap::<&str, Arc<Shader>>::with_capacity(containers.len());
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
+        let target_sets: HashSet<String> = if with_variant.is_empty() {
+            HashSet::new()
+        } else {
+            list.iter()
+                .filter(|listed| with_variant.contains(&listed.key()))
+                .filter_map(|listed| Some(listed.graphics()?.target_set()))
+                .collect()
+        };
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
-                .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
+                .map(|(stage, hash)| {
+                    if let Some(shader) = resolved.get(hash.as_str()) {
+                        return Some(shader.clone());
+                    }
+                    let &(full, container) = containers.get(hash)?;
+                    let shader = super::shader_hashed(stage, container, full);
+                    resolved.insert(hash, shader.clone());
+                    Some(shader)
+                })
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
                 continue;
             };
             let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let variant = !target_sets.is_empty() && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
             queue(&p);
             queued += 1;

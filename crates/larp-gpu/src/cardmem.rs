@@ -293,9 +293,14 @@ fn placement_room() -> u64 {
     look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
 }
 
+/// Series X has larger render targets and a 13.5 GiB title address budget.
+/// Keep full-resolution resources, but use the compact layout on 12 GiB cards.
+fn compact_layout(budget: u64, console: crate::console::Console) -> bool {
+    budget < SHARE_UNDER || (console == crate::console::Console::SeriesX && budget <= 12 << 30)
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
+/// title's resources share pages (`crate::poolheap`): under [`compact_layout`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
@@ -310,18 +315,18 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| compact_layout(f.budget, crate::console::current()))),
     })
 }
 
-/// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
+/// Whether the console and budget call for compact heaps,
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
 pub(crate) fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match TIGHT.get() {
         Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| compact_layout(f.budget, crate::console::current()))),
     }
 }
 
@@ -413,6 +418,19 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn series_x_compacts_twelve_gib_without_changing_larger_cards_or_series_s() {
+        use crate::console::Console::{SeriesS, SeriesX};
+        for console in [SeriesS, SeriesX] {
+            assert!(compact_layout(EIGHT_GB_BUDGET, console));
+            assert!(!compact_layout(12 * GIB + 1, console));
+        }
+        for budget in [10 * GIB, 11 * GIB, 12 * GIB] {
+            assert!(compact_layout(budget, SeriesX));
+            assert!(!compact_layout(budget, SeriesS));
+        }
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {

@@ -35,7 +35,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
-    described: OnceLock<String>,
+    described: OnceLock<Arc<str>>,
 }
 
 impl Default for GraphicsState {
@@ -260,7 +260,29 @@ impl GraphicsState {
     /// its blob on disk and of the key a title pipeline has across runs.
     /// Cached across calls for the current state.
     pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.format_description())
+        self.described.get_or_init(|| {
+            // Different shaders often use identical multi-KiB descriptions.
+            // Compare the entire string so the blob key stays byte-for-byte identical.
+            use std::collections::HashSet;
+            use std::sync::LazyLock;
+            static DESCRIPTIONS: LazyLock<RwLock<HashSet<Arc<str>>>> = LazyLock::new(Default::default);
+            let text = self.format_description();
+            let read = DESCRIPTIONS.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(shared) = read.get(text.as_str()) {
+                return shared.clone();
+            }
+            drop(read);
+            let mut pool = DESCRIPTIONS.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(shared) = pool.get(text.as_str()) {
+                return shared.clone();
+            }
+            let shared: Arc<str> = text.into();
+            // Bound retention even for titles that generate unique states.
+            if pool.len() < 4096 {
+                pool.insert(shared.clone());
+            }
+            shared
+        })
     }
 
     fn format_description(&self) -> String {
@@ -2126,6 +2148,16 @@ mod tests {
         };
         let subobject = InputLayoutSubobject { kind: 12, _pad: 0, layout };
         unsafe { g.read(12, std::ptr::from_ref(&subobject).cast()) }
+    }
+
+    #[test]
+    fn equal_states_share_the_description_until_mutation() {
+        let a = GraphicsState::default();
+        let mut b = GraphicsState::default();
+        assert_eq!(a.describe().as_ptr(), b.describe().as_ptr());
+        assert!(feed_subobject(&mut b, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK.0 as u32, 123u32));
+        assert_ne!(a.describe(), b.describe());
+        assert_eq!(b.describe(), b.describe_legacy());
     }
 
     #[test]

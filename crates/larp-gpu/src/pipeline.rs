@@ -62,15 +62,15 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
-    container: Vec<u8>,
+    container: Arc<[u8]>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
-    translated: OnceLock<Option<Translated>>,
+    translated: OnceLock<Option<Box<Translated>>>,
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
     /// pipeline that used a shader replacement.
-    unreplaced: OnceLock<Option<Translated>>,
+    unreplaced: OnceLock<Option<Box<Translated>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
-    quad: OnceLock<Option<Translated>>,
+    quad: OnceLock<Option<Box<Translated>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -101,7 +101,10 @@ pub(crate) fn kept() -> [u64; 4] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shader_hashed(stage, bytes, blake3::hash(bytes))
+}
+
+fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -113,7 +116,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
-                container: bytes.to_vec(),
+                container: Arc::from(bytes),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
@@ -174,7 +177,7 @@ impl Shader {
     #[inline(always)]
     pub(crate) fn translated(&self) -> Option<&Translated> {
         if let Some(t) = self.translated.get() {
-            return t.as_ref();
+            return t.as_deref();
         }
         self.translated_slow()
     }
@@ -323,7 +326,7 @@ impl Shader {
     #[inline(always)]
     pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
         if let Some(t) = self.unreplaced.get() {
-            return t.as_ref();
+            return t.as_deref();
         }
         self.unreplaced_translated_slow()
     }
@@ -364,7 +367,7 @@ impl Shader {
     #[inline(always)]
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         if let Some(t) = self.quad.get() {
-            return t.as_ref();
+            return t.as_deref();
         }
         self.quad_translated_slow()
     }
@@ -426,19 +429,19 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed(cell: &OnceLock<Option<Box<Translated>>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
     if let Some(t) = cell.get() {
-        return t.as_ref();
+        return t.as_deref();
     }
     let began = std::time::Instant::now();
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
-        init()
+        init().map(Box::new)
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    t.as_ref()
+    t.as_deref()
 }
 
 /// Whether the console depth-tests the pixel program of `container` before it
@@ -473,7 +476,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         }
     };
     let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let _ = translated.set(Some(Box::new(Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -482,13 +485,13 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         threads: None,
         replaced: false,
         plan: OnceLock::new(),
-    }));
+    })));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
-        container: Vec::new(),
+        container: Arc::from([]),
         builder_spilled: OnceLock::new(),
         translated,
         unreplaced: OnceLock::new(),

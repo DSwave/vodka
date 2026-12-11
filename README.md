@@ -1,5 +1,15 @@
 # VODKA
 
+## Swave fork for Series X
+
+This fork of [skuza-oss/vodka](https://github.com/skuza-oss/vodka) targets Series X at 4K on 12 GiB graphics cards. The benchmarks and prebuilt releases linked below belong to upstream. Build this checkout to use these changes.
+
+- On Series X with a DXGI local budget up to 12 GiB, the existing alias pool can share compatible render targets, streamed textures use 32 MiB blocks, and empty buffer heaps can retire under pressure. The Series S threshold stays below 10 GiB.
+- The pipeline loader indexes shader payloads in place and resolves each referenced shader once. Saves stream shared payloads through a 256 KiB buffer. Pipeline states reuse identical descriptions and allocate translated variants and completed pipelines on demand.
+- Texture detail, ray tracing, upscaler scale and shader output are unchanged. Existing shader and pipeline blobs remain usable. Switching executables invalidates the warm manifest for one launch.
+
+To compare memory layouts on a Series X budget of 10–12 GiB, set `LARP_ALIAS_SHARE=0` and `LARP_TEX_BLOCK_MB=64` for the older allocation sizes. Remove both variables to restore the fork defaults. For rendered FPS measurements, set `LARP_FRAME_RATE=60`, `LARP_FRAME_GENERATION=off` and `LARP_RESOLUTION=3840x2160`. Use the same save, camera route, render scale, executable path and warmed cache in both runs.
+
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.

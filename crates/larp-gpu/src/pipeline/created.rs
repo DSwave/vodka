@@ -149,7 +149,7 @@ struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<(String, Vec<u8>)>,
+    fresh_shaders: Vec<(String, Arc<[u8]>)>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
 }
@@ -212,21 +212,27 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
-    let mut out = Vec::new();
-    if whole == 0 {
-        out.extend_from_slice(tag);
-    }
-    for (_, body) in bodies {
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(body);
-    }
+fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, impl AsRef<[u8]>)]) -> std::io::Result<u64> {
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     file.set_len(whole)?;
     file.seek(SeekFrom::End(0))?;
-    file.write_all(&out)?;
-    file.sync_data()?;
-    Ok(whole + out.len() as u64)
+    // A cold save can be hundreds of MiB. Keep a bounded staging buffer and
+    // stream the shared containers, leaving the last complete offset retryable.
+    let mut out = std::io::BufWriter::with_capacity(256 << 10, file);
+    let mut end = whole;
+    if whole == 0 {
+        out.write_all(tag)?;
+        end += tag.len() as u64;
+    }
+    for (_, body) in bodies {
+        let body = body.as_ref();
+        out.write_all(&(body.len() as u32).to_le_bytes())?;
+        out.write_all(body)?;
+        end += 4 + body.len() as u64;
+    }
+    out.flush()?;
+    out.get_ref().sync_data()?;
+    Ok(end)
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -252,7 +258,8 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     }
     let disk = disk.get_or_insert_with(|| {
         let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
-        let (stored, shaders_whole) = parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
+        let bytes = shader_file();
+        let (stored, shaders_whole) = parse_shaders(&bytes);
         Disk {
             keys: records.iter().map(Listed::key).collect(),
             whole,
@@ -312,7 +319,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
 /// The stored containers of a file's bytes by their hash as logged, and
 /// the length up to the last whole one. Parallelizes blake3 hashing across
 /// up to 8 threads for large shader stores (`larpcity/larp#4038`).
-fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
+pub(crate) fn parse_shaders(bytes: &[u8]) -> (HashMap<String, (blake3::Hash, &[u8])>, u64) {
     if !bytes.starts_with(SHADERS_TAG) {
         return (HashMap::new(), 0);
     }
@@ -331,14 +338,15 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     let mut stored = HashMap::with_capacity(slices.len());
     if threads <= 1 || bytes.len() < 256 * 1024 {
         for container in slices {
-            stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container.to_vec());
+            let hash = blake3::hash(container);
+            stored.insert(hash.to_hex()[..16].to_owned(), (hash, container));
         }
         return (stored, whole as u64);
     }
     let chunk_size = (slices.len() / (threads * 4)).clamp(16, 256);
     let chunks: Vec<&[&[u8]]> = slices.chunks(chunk_size).collect();
     let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Mutex<Option<Vec<String>>>> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+    let results: Vec<Mutex<Option<Vec<blake3::Hash>>>> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| loop {
@@ -346,7 +354,7 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
                 let Some(&chunk) = chunks.get(idx) else { break };
                 let mut hashes = Vec::with_capacity(chunk.len());
                 for &container in chunk {
-                    hashes.push(blake3::hash(container).to_hex()[..16].to_owned());
+                    hashes.push(blake3::hash(container));
                 }
                 *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(hashes);
             });
@@ -355,17 +363,16 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     for (chunk, slot) in chunks.into_iter().zip(results) {
         let hashes = slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("all chunks hashed");
         for (&container, hash) in chunk.iter().zip(hashes) {
-            stored.insert(hash, container.to_vec());
+            stored.insert(hash.to_hex()[..16].to_owned(), (hash, container));
         }
     }
     (stored, whole as u64)
 }
 
-/// The container of every shader a listed creation names, by its hash as
-/// logged; empty with no cache folder or no file.
-pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
-    let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+/// Keep the store alive only while queueing. Ranges borrow the file and
+/// the first reference to each container resolves its full digest once.
+pub(crate) fn shader_file() -> Vec<u8> {
+    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
@@ -519,4 +526,52 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_store_recovers_a_partial_record_and_borrows_the_payload() {
+        let path = std::env::temp_dir().join(format!("vodka-store-{}-{}.bin", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let body: Arc<[u8]> = Arc::from([1u8, 2, 3]);
+        let first = append(&path, 0, SHADERS_TAG, &[(String::new(), body)]).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, [SHADERS_TAG.as_slice(), &[3, 0, 0, 0, 1, 2, 3]].concat());
+        bytes.extend_from_slice(&[4, 0, 0, 0, 5]);
+        std::fs::write(&path, &bytes).unwrap();
+        let (index, whole) = parse_shaders(&bytes);
+        assert_eq!(whole, first);
+        let hash = blake3::hash(&[1, 2, 3]);
+        let (digest, slice) = index[&hash.to_hex()[..16]];
+        assert_eq!(hash, digest);
+        assert_eq!(slice.as_ptr(), bytes[12..].as_ptr());
+        let end = append(&path, whole, SHADERS_TAG, &[(String::new(), vec![7; 300_000])]).unwrap();
+        let final_bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let (index, complete) = parse_shaders(&final_bytes);
+        assert_eq!(index.len(), 2);
+        assert_eq!(complete, end);
+        assert_eq!(end, first + 300_004);
+    }
+
+    #[test]
+    fn parallel_index_matches_every_original_digest() {
+        let mut bytes = SHADERS_TAG.to_vec();
+        for n in 0..=255u8 {
+            bytes.extend_from_slice(&1024u32.to_le_bytes());
+            bytes.extend_from_slice(&[n; 1024]);
+        }
+        let (index, end) = parse_shaders(&bytes);
+        assert_eq!(index.len(), 256);
+        assert_eq!(end, bytes.len() as u64);
+        for n in 0..=255u8 {
+            let hash = blake3::hash(&[n; 1024]);
+            let (full, payload) = index[&hash.to_hex()[..16]];
+            assert_eq!(full, hash);
+            assert_eq!(payload, &[n; 1024]);
+        }
+    }
 }
